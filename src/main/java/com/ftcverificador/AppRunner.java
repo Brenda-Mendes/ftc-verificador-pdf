@@ -4,16 +4,12 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.LocalDate;
-import java.time.format.DateTimeFormatter;
 import java.util.List;
-import java.util.Locale;
+import java.util.OptionalInt;
 
 public class AppRunner {
 
-    public static final String PROCESSING_FOLDER_PREFIX = "Processamento_NFCom_";
-
-    private static final DateTimeFormatter FOLDER_DATE_FORMAT =
-            DateTimeFormatter.ofPattern("yyyy-MM-dd", Locale.ROOT);
+    public static final String PROCESSING_FOLDER_PREFIX = "Processamento NFCOM - Lote ";
 
     public RunResult run(
             Path pdfInput,
@@ -22,6 +18,8 @@ public class AppRunner {
             Path xmlZipPath,
             ProcessingListener listener
     ) throws IOException {
+
+        LocalDate dataProcessamento = LocalDate.now();
 
         validateInputs(
                 pdfInput,
@@ -34,8 +32,9 @@ public class AppRunner {
                 ? new SilentProcessingListener()
                 : listener;
 
+        OptionalInt lote = PdfInputService.identificarLote(pdfInput);
         Path processingDir =
-                resolveProcessingDirectory(outputBaseDir);
+                resolveProcessingDirectory(outputBaseDir, lote);
 
         Path normalizedProcessingDir =
                 processingDir.toAbsolutePath().normalize();
@@ -58,6 +57,13 @@ public class AppRunner {
         }
 
         safeListener.onStatus("Novo processamento iniciado.");
+        safeListener.onStatus(lote.isPresent()
+                ? "Lote identificado: " + lote.getAsInt()
+                : "Não foi possível identificar o lote devido ao nome da entrada: "
+                        + pdfInput.getFileName());
+        safeListener.onStatus(xlsxPath == null
+                ? "Modo sem planilha: PDFs organizados por conta."
+                : "Modo com planilha: associação aos CTs habilitada.");
         safeListener.onStatus("Pasta final: " + processingDir);
 
         boolean zipPdfInput =
@@ -108,7 +114,9 @@ public class AppRunner {
             SpreadsheetService spreadsheetService =
                     new SpreadsheetService(
                             xlsxPath,
-                            processingDir
+                            processingDir,
+                            lote,
+                            dataProcessamento
                     );
 
             PdfService pdfService =
@@ -180,7 +188,9 @@ public class AppRunner {
             );
 
             safeListener.onStatus(
-                    "Processamento concluído. Contas encontradas: "
+                    xlsxPath == null
+                            ? "Processamento concluído. Contas identificadas: " + spreadsheetService.getNoScenarioAccountsCount()
+                            : "Processamento concluído. Contas encontradas: "
                             + spreadsheetService.getFoundAccountsCount()
                             + " | Contas não encontradas: "
                             + spreadsheetService.getNotFoundAccountsCount()
@@ -216,7 +226,8 @@ public class AppRunner {
     }
 
     private Path resolveProcessingDirectory(
-            Path outputBaseDir
+            Path outputBaseDir,
+            OptionalInt lote
     ) throws IOException {
 
         Path base =
@@ -226,8 +237,9 @@ public class AppRunner {
 
         String baseFolderName =
                 PROCESSING_FOLDER_PREFIX
-                        + LocalDate.now()
-                                .format(FOLDER_DATE_FORMAT);
+                        + (lote.isPresent()
+                                ? String.valueOf(lote.getAsInt())
+                                : "não identificado");
 
         Path processingDir =
                 base.resolve(baseFolderName);
@@ -278,18 +290,13 @@ public class AppRunner {
             );
         }
 
-        if (xlsxPath == null
-                || !Files.isRegularFile(xlsxPath)) {
-
-            throw new IllegalArgumentException(
-                    "Selecione uma planilha Excel válida."
-            );
-        }
-
-        if (!PdfService.isXlsxFile(xlsxPath)) {
-            throw new IllegalArgumentException(
-                    "A planilha selecionada deve possuir extensão .xlsx."
-            );
+        if (xlsxPath != null) {
+            if (!Files.isRegularFile(xlsxPath)) {
+                throw new IllegalArgumentException("Selecione uma planilha Excel válida.");
+            }
+            if (!PdfService.isXlsxFile(xlsxPath)) {
+                throw new IllegalArgumentException("A planilha selecionada deve possuir extensão .xlsx.");
+            }
         }
 
         /*

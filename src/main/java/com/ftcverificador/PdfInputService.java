@@ -7,11 +7,18 @@ import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.util.Comparator;
 import java.util.List;
+import java.util.OptionalInt;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import java.util.stream.Stream;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
 
 public class PdfInputService implements AutoCloseable {
+
+    private static final Pattern LOTE_PATTERN = Pattern.compile(
+            "^\\d{14}_FTC\\.PSFM\\.L\\d{3}\\.NB\\d{3}\\.PRINTER\\.L\\d{4}(\\d{3})\\.S\\d{2}_PDF\\.zip$",
+            Pattern.CASE_INSENSITIVE);
 
     private final Path sourcePath;
     private final Path pdfRoot;
@@ -25,6 +32,17 @@ public class PdfInputService implements AutoCloseable {
         this.sourcePath = sourcePath;
         this.pdfRoot = pdfRoot;
         this.temporary = temporary;
+    }
+
+    public static OptionalInt identificarLote(Path inputPath) {
+        if (inputPath == null || inputPath.getFileName() == null
+                || Files.isDirectory(inputPath)) {
+            return OptionalInt.empty();
+        }
+        Matcher matcher = LOTE_PATTERN.matcher(inputPath.getFileName().toString());
+        return matcher.matches()
+                ? OptionalInt.of(Integer.parseInt(matcher.group(1)))
+                : OptionalInt.empty();
     }
 
     public static PdfInputService open(Path inputPath) throws IOException {

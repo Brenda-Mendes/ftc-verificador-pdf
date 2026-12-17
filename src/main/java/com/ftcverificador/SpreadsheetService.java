@@ -8,13 +8,17 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.text.Normalizer;
+import java.time.LocalDate;
+import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.OptionalInt;
 import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -32,6 +36,9 @@ import org.apache.poi.ss.usermodel.Row;
 import org.apache.poi.ss.usermodel.Sheet;
 import org.apache.poi.ss.usermodel.VerticalAlignment;
 import org.apache.poi.ss.util.CellRangeAddress;
+import org.apache.poi.xssf.usermodel.DefaultIndexedColorMap;
+import org.apache.poi.xssf.usermodel.XSSFCellStyle;
+import org.apache.poi.xssf.usermodel.XSSFColor;
 import org.apache.poi.xssf.usermodel.XSSFWorkbook;
 
 public class SpreadsheetService {
@@ -43,7 +50,7 @@ public class SpreadsheetService {
     private static final String NOT_FOUND_SHEET_NAME = "CTs Não Encontrados";
 
     public static final String REPORT_FILE_NAME = "Relatorio_Processamento.xlsx";
-    public static final String ACCESS_KEYS_TXT_FILE_NAME = "Chaves_Acesso_por_CT_e_Conta.txt";
+    public static final String ACCESS_KEYS_TXT_FILE_NAME = "Chaves de acesso - Lote não identificado.txt";
     public static final String NO_SCENARIO_FOLDER_NAME = "Contas sem Cenário";
 
     private static final Pattern CT_PATTERN = Pattern.compile(
@@ -54,6 +61,8 @@ public class SpreadsheetService {
     private final Path outputRootDir;
     private final Path reportPath;
     private final Path noScenarioDir;
+    private final OptionalInt lote;
+    private final LocalDate dataProcessamento;
 
     private final DataFormatter formatter = new DataFormatter();
 
@@ -69,20 +78,38 @@ public class SpreadsheetService {
     private final Set<String> foundAccountKeys = new LinkedHashSet<>();
     private final Set<String> foundRecordKeys = new LinkedHashSet<>();
 
+    // Dados de todas as contas recebidas, independentemente da planilha.
+    private final Map<String, String> receivedDisplayAccounts = new LinkedHashMap<>();
+    private final Map<String, Map<Path, Integer>> receivedDanfesBySource = new LinkedHashMap<>();
+
     private final List<PendingNoScenarioCopy> pendingNoScenarioCopies = new ArrayList<>();
     private final Set<String> noScenarioAccountKeys = new LinkedHashSet<>();
+    private final Map<String, Set<Path>> noScenarioSources = new HashMap<>();
+    private final Map<String, String> noScenarioDisplayAccounts = new LinkedHashMap<>();
+    private final LinkedHashMap<String, LinkedHashSet<String>> noScenarioAccessKeys = new LinkedHashMap<>();
     private final List<NoScenarioRecord> noScenarioRecords = new ArrayList<>();
 
     public SpreadsheetService(
             Path xlsxPath,
             Path outputRootDir
     ) throws IOException {
+        this(xlsxPath, outputRootDir, OptionalInt.empty());
+    }
 
-        if (xlsxPath == null) {
-            throw new IllegalArgumentException(
-                    "A planilha de cenários não foi informada."
-            );
-        }
+    public SpreadsheetService(
+            Path xlsxPath,
+            Path outputRootDir,
+            OptionalInt lote
+    ) throws IOException {
+        this(xlsxPath, outputRootDir, lote, LocalDate.now());
+    }
+
+    public SpreadsheetService(
+            Path xlsxPath,
+            Path outputRootDir,
+            OptionalInt lote,
+            LocalDate dataProcessamento
+    ) throws IOException {
 
         if (outputRootDir == null) {
             throw new IllegalArgumentException(
@@ -90,14 +117,17 @@ public class SpreadsheetService {
             );
         }
 
-        this.xlsxPath = xlsxPath.toAbsolutePath().normalize();
+        this.lote = lote == null ? OptionalInt.empty() : lote;
+        this.dataProcessamento = dataProcessamento == null
+                ? LocalDate.now() : dataProcessamento;
+        this.xlsxPath = xlsxPath == null ? null : xlsxPath.toAbsolutePath().normalize();
         this.outputRootDir = outputRootDir.toAbsolutePath().normalize();
         this.reportPath = this.outputRootDir.resolve(REPORT_FILE_NAME);
         this.noScenarioDir = this.outputRootDir.resolve(NO_SCENARIO_FOLDER_NAME);
 
         Files.createDirectories(this.outputRootDir);
 
-        this.accountIndex = loadAccountIndex();
+        this.accountIndex = this.xlsxPath == null ? new HashMap<>() : loadAccountIndex();
     }
 
     public int markMatches(
@@ -119,11 +149,23 @@ public class SpreadsheetService {
                 continue;
             }
 
+            receivedDisplayAccounts.putIfAbsent(accountKey, normalizeAccount(account));
+            receivedDanfesBySource.computeIfAbsent(accountKey, ignored -> new LinkedHashMap<>())
+                    .putIfAbsent(normalizedPdfPath, dadosConta.getChavesAcesso().size());
+
             List<AccountDestination> destinations = accountIndex.get(accountKey);
 
             if (destinations == null || destinations.isEmpty()) {
 
-                if (noScenarioAccountKeys.add(accountKey)) {
+                noScenarioAccountKeys.add(accountKey);
+                String displayAccount = noScenarioDisplayAccounts.computeIfAbsent(
+                        accountKey, ignored -> normalizeAccount(account));
+                addAccessKeys(
+                        noScenarioAccessKeys.computeIfAbsent(
+                                displayAccount, ignored -> new LinkedHashSet<>()),
+                        dadosConta.getChavesAcesso()
+                );
+                if (noScenarioSources.computeIfAbsent(accountKey, ignored -> new LinkedHashSet<>()).add(normalizedPdfPath)) {
                     pendingNoScenarioCopies.add(
                             new PendingNoScenarioCopy(
                                     account,
@@ -401,160 +443,95 @@ public class SpreadsheetService {
     }
 
     private void writeAccessKeysTxt() throws IOException {
-
-        /*
-         * Estrutura:
-         *
-         * CT -> Conta -> Chaves de acesso
-         *
-         * A mesma conta pode pertencer a mais de um CT.
-         * Nesse caso, ela aparece em cada CT correspondente.
-         */
         Map<String, LinkedHashMap<String, LinkedHashSet<String>>>
                 accessKeysByCtAndAccount = new LinkedHashMap<>();
 
         for (PendingCopy pendingCopy : pendingCopies) {
-
-            String ctLabel = extractCtLabel(
-                    pendingCopy.testName
-            );
-
-            String account = normalizeAccount(
-                    pendingCopy.account
-            );
+            String ctLabel = extractCtLabel(pendingCopy.testName);
+            String account = normalizeAccount(pendingCopy.account);
 
             if (account.isEmpty()) {
                 continue;
             }
 
-            LinkedHashMap<String, LinkedHashSet<String>>
-                    accountsByCt =
-                    accessKeysByCtAndAccount.computeIfAbsent(
-                            ctLabel,
-                            ignored -> new LinkedHashMap<>()
-                    );
+            LinkedHashSet<String> keys = accessKeysByCtAndAccount
+                    .computeIfAbsent(ctLabel, ignored -> new LinkedHashMap<>())
+                    .computeIfAbsent(account, ignored -> new LinkedHashSet<>());
 
-            LinkedHashSet<String> keys =
-                    accountsByCt.computeIfAbsent(
-                            account,
-                            ignored -> new LinkedHashSet<>()
-                    );
-
-            for (String rawKey : pendingCopy.accessKeys) {
-
-                if (rawKey == null) {
-                    continue;
-                }
-
-                String key =
-                        rawKey.replaceAll("\\D", "");
-
-                if (key.length() == 44) {
-                    keys.add(key);
-                }
-            }
+            addAccessKeys(keys, pendingCopy.accessKeys);
         }
 
-        Path txtPath =
-                outputRootDir.resolve(
-                        ACCESS_KEYS_TXT_FILE_NAME
-                );
+        String fileName = lote.isPresent()
+                ? "Chaves de acesso - Lote " + lote.getAsInt() + ".txt"
+                : ACCESS_KEYS_TXT_FILE_NAME;
 
-        List<String> ctLabels =
-                new ArrayList<>(
-                        accessKeysByCtAndAccount.keySet()
-                );
-
+        Path txtPath = outputRootDir.resolve(fileName);
+        List<String> ctLabels = new ArrayList<>(accessKeysByCtAndAccount.keySet());
         ctLabels.sort(String::compareToIgnoreCase);
 
-        String separator =
-                "=".repeat(79);
+        String separator = "=".repeat(79);
+        StringBuilder content = new StringBuilder();
 
-        StringBuilder content =
-                new StringBuilder();
-
-        for (
-                int ctIndex = 0;
-                ctIndex < ctLabels.size();
-                ctIndex++
-        ) {
-
-            String ctLabel =
-                    ctLabels.get(ctIndex);
-
-            LinkedHashMap<String, LinkedHashSet<String>>
-                    accounts =
-                    accessKeysByCtAndAccount.get(ctLabel);
-
-            /*
-             * Não cria um bloco vazio caso esse CT não possua
-             * nenhuma chave válida de 44 dígitos.
-             */
-            boolean hasAnyKey =
-                    accounts.values()
-                            .stream()
-                            .anyMatch(keys -> !keys.isEmpty());
-
-            if (!hasAnyKey) {
-                continue;
-            }
-
-            content.append(separator)
-                    .append(System.lineSeparator());
-
-            content.append(
-                            formatCtLabelForTxt(ctLabel)
-                    )
-                    .append(System.lineSeparator());
-
-            content.append(separator)
-                    .append(System.lineSeparator())
-                    .append(System.lineSeparator());
-
-            List<String> accountNumbers =
-                    new ArrayList<>(
-                            accounts.keySet()
-                    );
-
-            accountNumbers.sort(
-                    String::compareToIgnoreCase
-            );
-
-            for (String account : accountNumbers) {
-
-                Set<String> keys =
-                        accounts.get(account);
-
-                if (keys == null || keys.isEmpty()) {
-                    continue;
-                }
-
-                content.append("CONTA: ")
-                        .append(account)
-                        .append(System.lineSeparator());
-
-                for (String key : keys) {
-                    content.append("NFCom")
-                            .append(key)
-                            .append(System.lineSeparator());
-                }
-
-                content.append(
-                        System.lineSeparator()
-                );
-            }
+        for (String ctLabel : ctLabels) {
+            appendAccessKeysSection(content, separator,
+                    formatCtLabelForTxt(ctLabel), accessKeysByCtAndAccount.get(ctLabel));
         }
+
+        // Contas sem CT sempre ficam depois dos blocos de CT.
+        appendAccessKeysSection(content, separator,
+                "Contas Sem CTs Associados", noScenarioAccessKeys);
 
         if (content.length() > 0) {
-            content.append(separator)
-                    .append(System.lineSeparator());
+            content.append(separator).append(System.lineSeparator());
         }
 
-        Files.writeString(
-                txtPath,
-                content.toString(),
-                StandardCharsets.UTF_8
-        );
+        Files.writeString(txtPath, content.toString(), StandardCharsets.UTF_8);
+    }
+
+    private static void addAccessKeys(Set<String> keys, Set<String> rawKeys) {
+        if (rawKeys == null) {
+            return;
+        }
+        for (String rawKey : rawKeys) {
+            if (rawKey == null) {
+                continue;
+            }
+            String key = rawKey.replaceAll("\\D", "");
+            if (key.length() == 44) {
+                keys.add(key);
+            }
+        }
+    }
+
+    private static void appendAccessKeysSection(
+            StringBuilder content,
+            String separator,
+            String title,
+            Map<String, LinkedHashSet<String>> accounts
+    ) {
+        if (accounts.values().stream().noneMatch(keys -> !keys.isEmpty())) {
+            return;
+        }
+
+        String line = System.lineSeparator();
+        content.append(separator).append(line)
+                .append(title).append(line)
+                .append(separator).append(line).append(line);
+
+        List<String> accountNumbers = new ArrayList<>(accounts.keySet());
+        accountNumbers.sort(String::compareToIgnoreCase);
+
+        for (String account : accountNumbers) {
+            Set<String> keys = accounts.get(account);
+            if (keys.isEmpty()) {
+                continue;
+            }
+            content.append("CONTA: ").append(account).append(line);
+            for (String key : keys) {
+                content.append("NFCom").append(key).append(line);
+            }
+            content.append(line);
+        }
     }
 
     private String formatCtLabelForTxt(
@@ -590,11 +567,12 @@ public class SpreadsheetService {
             Path pdfTarget =
                     noScenarioDir.resolve(finalPdfName);
 
-            Files.copy(
-                    pendingCopy.sourcePath,
-                    pdfTarget,
-                    StandardCopyOption.REPLACE_EXISTING
-            );
+            int suffix = 2;
+            while (Files.exists(pdfTarget)) {
+                finalPdfName = accountFileName + "_" + suffix++ + ".pdf";
+                pdfTarget = noScenarioDir.resolve(finalPdfName);
+            }
+            Files.copy(pendingCopy.sourcePath, pdfTarget);
 
             String originalPdfName =
                     pendingCopy.sourcePath.getFileName() == null
@@ -607,85 +585,6 @@ public class SpreadsheetService {
                             finalPdfName,
                             originalPdfName,
                             pendingCopy.danfeCount
-                    )
-            );
-        }
-    }
-
-    private void createNoCtAccountsSheet(
-            XSSFWorkbook workbook
-    ) {
-
-        Sheet sheet =
-                workbook.createSheet("Contas sem CTs");
-
-        sheet.setDisplayGridlines(false);
-        sheet.setDefaultRowHeightInPoints(20);
-        sheet.setZoom(95);
-
-        CellStyle headerStyle =
-                createHeaderStyle(workbook);
-
-        CellStyle normalStyle =
-                createNormalStyle(workbook);
-
-        CellStyle centeredStyle =
-                workbook.createCellStyle();
-
-        centeredStyle.cloneStyleFrom(normalStyle);
-        centeredStyle.setAlignment(
-                HorizontalAlignment.CENTER
-        );
-
-        Row headerRow = sheet.createRow(0);
-        headerRow.setHeightInPoints(30);
-
-        String[] headers = {
-                "Conta",
-                "Qtd. DANFEs"
-        };
-
-        for (
-                int column = 0;
-                column < headers.length;
-                column++
-        ) {
-            Cell cell =
-                    headerRow.createCell(column);
-
-            cell.setCellValue(headers[column]);
-            cell.setCellStyle(headerStyle);
-        }
-
-        int rowIndex = 1;
-
-        for (NoScenarioRecord record : noScenarioRecords) {
-
-            Row row = sheet.createRow(rowIndex++);
-
-            createTextCell(
-                    row,
-                    0,
-                    record.account,
-                    centeredStyle
-            );
-
-            Cell danfeCell = row.createCell(1);
-            danfeCell.setCellValue(record.danfeCount);
-            danfeCell.setCellStyle(centeredStyle);
-        }
-
-        sheet.setColumnWidth(0, 24 * 256);
-        sheet.setColumnWidth(1, 18 * 256);
-        sheet.createFreezePane(0, 1);
-
-        if (rowIndex > 1) {
-            sheet.setAutoFilter(
-                    new CellRangeAddress(
-                            0,
-                            rowIndex - 1,
-                            0,
-                            1
                     )
             );
         }
@@ -764,7 +663,6 @@ public class SpreadsheetService {
             createAccountsSheet(workbook, foundAccounts);
             createScenarioSummarySheet(workbook, foundAccounts);
             createNotFoundCtSheet(workbook, foundAccounts);
-            createNoCtAccountsSheet(workbook);
             workbook.setActiveSheet(0);
 
             try (OutputStream output = Files.newOutputStream(reportPath)) {
@@ -773,97 +671,110 @@ public class SpreadsheetService {
         }
     }
 
+    private record AccountReportRow(
+            String account, String ct, int danfeCount, String scenario
+    ) {}
+
+    private int receivedDanfeCount(String accountKey) {
+        return receivedDanfesBySource.getOrDefault(accountKey, Map.of())
+                .values().stream().mapToInt(Integer::intValue).sum();
+    }
+
+    private List<AccountReportRow> buildUnifiedAccountRows(List<FoundAccountRecord> records) {
+        List<AccountReportRow> rows = new ArrayList<>();
+
+        for (FoundAccountRecord record : records) {
+            String accountKey = normalizeAccountForMatching(record.account);
+            String account = receivedDisplayAccounts.getOrDefault(
+                    accountKey, normalizeAccount(record.account));
+            rows.add(new AccountReportRow(account, formatCtLabelForTxt(extractCtLabel(record.testName)),
+                    receivedDanfeCount(accountKey), record.testName));
+        }
+
+        // Uma linha por conta sem CT, mesmo quando há vários PDFs.
+        Set<String> accountsWithoutCt = new LinkedHashSet<>();
+        for (NoScenarioRecord record : noScenarioRecords) {
+            accountsWithoutCt.add(normalizeAccountForMatching(record.account));
+        }
+
+        for (String key : accountsWithoutCt) {
+            rows.add(new AccountReportRow(receivedDisplayAccounts.getOrDefault(key, key),
+                    "Sem CT", receivedDanfeCount(key), ""));
+        }
+
+        rows.sort(Comparator.comparing(AccountReportRow::account)
+                .thenComparing(AccountReportRow::ct));
+        return rows;
+    }
+
     private void createAccountsSheet(
             XSSFWorkbook workbook,
             List<FoundAccountRecord> records
     ) {
         Sheet sheet = workbook.createSheet(REPORT_SHEET_NAME);
         sheet.setDisplayGridlines(false);
-        sheet.setDefaultRowHeightInPoints(20);
         sheet.setZoom(90);
+        sheet.setDefaultRowHeightInPoints(22);
 
         CellStyle headerStyle = createHeaderStyle(workbook);
         CellStyle normalStyle = createNormalStyle(workbook);
 
-        CellStyle accountStyle = workbook.createCellStyle();
-        accountStyle.cloneStyleFrom(normalStyle);
-        accountStyle.setAlignment(HorizontalAlignment.CENTER);
-
         CellStyle alternateStyle = workbook.createCellStyle();
         alternateStyle.cloneStyleFrom(normalStyle);
-        alternateStyle.setFillForegroundColor(
-                IndexedColors.GREY_25_PERCENT.getIndex()
-        );
-        alternateStyle.setFillPattern(
-                FillPatternType.SOLID_FOREGROUND
-        );
+        setReportFill(alternateStyle, 0xF4F5F7);
 
-        CellStyle alternateAccountStyle = workbook.createCellStyle();
-        alternateAccountStyle.cloneStyleFrom(alternateStyle);
-        alternateAccountStyle.setAlignment(
-                HorizontalAlignment.CENTER
-        );
+        CellStyle centeredStyle = workbook.createCellStyle();
+        centeredStyle.cloneStyleFrom(normalStyle);
+        centeredStyle.setAlignment(HorizontalAlignment.CENTER);
 
-        Row headerRow = sheet.createRow(0);
-        headerRow.setHeightInPoints(30);
+        CellStyle alternateCenteredStyle = workbook.createCellStyle();
+        alternateCenteredStyle.cloneStyleFrom(alternateStyle);
+        alternateCenteredStyle.setAlignment(HorizontalAlignment.CENTER);
 
-        String[] headers = {
-                "Caso de Teste",
-                "Conta",
-                "Arquivo PDF"
-        };
+        CellStyle noCtStyle = workbook.createCellStyle();
+        noCtStyle.cloneStyleFrom(centeredStyle);
+        setReportFill(noCtStyle, 0xFDE8E8);
+        Font noCtFont = workbook.createFont();
+        noCtFont.setBold(true);
+        noCtFont.setColor(IndexedColors.DARK_RED.getIndex());
+        noCtFont.setFontHeightInPoints((short) 10);
+        noCtStyle.setFont(noCtFont);
 
-        for (int column = 0; column < headers.length; column++) {
-            Cell cell = headerRow.createCell(column);
-            cell.setCellValue(headers[column]);
-            cell.setCellStyle(headerStyle);
+        Row header = sheet.createRow(0);
+        header.setHeightInPoints(32);
+        String[] headers = {"Conta", "CT", "DANFEs da conta", "Caso de Teste"};
+        for (int i = 0; i < headers.length; i++) {
+            createTextCell(header, i, headers[i], headerStyle);
         }
 
         int rowIndex = 1;
-
-        for (FoundAccountRecord record : records) {
+        for (AccountReportRow record : buildUnifiedAccountRows(records)) {
             Row row = sheet.createRow(rowIndex);
             boolean alternate = rowIndex % 2 == 0;
+            CellStyle textStyle = alternate ? alternateStyle : normalStyle;
+            CellStyle centered = alternate ? alternateCenteredStyle : centeredStyle;
 
-            CellStyle textStyle = alternate
-                    ? alternateStyle
-                    : normalStyle;
+            // A conta é texto para preservar zeros à esquerda.
+            createTextCell(row, 0, record.account(), centered);
+            createTextCell(row, 1, record.ct(), "Sem CT".equals(record.ct()) ? noCtStyle : centered);
 
-            CellStyle accountCellStyle = alternate
-                    ? alternateAccountStyle
-                    : accountStyle;
+            Cell danfes = row.createCell(2);
+            danfes.setCellValue(record.danfeCount());
+            danfes.setCellStyle(centered);
 
-            createTextCell(row, 0, record.testName, textStyle);
-            createTextCell(row, 1, record.account, accountCellStyle);
-            createTextCell(row, 2, record.pdfFileName, textStyle);
+            createTextCell(row, 3, record.scenario(), textStyle);
 
-            int estimatedLines = Math.max(
-                    estimateLines(record.testName, 55),
-                    estimateLines(record.pdfFileName, 50)
-            );
-
-            row.setHeightInPoints(
-                    Math.max(27, estimatedLines * 15f)
-            );
-
+            int lines = estimateLines(record.scenario(), 65);
+            row.setHeightInPoints(Math.min(390, Math.max(24, lines * 15f + 5)));
             rowIndex++;
         }
 
-        sheet.setColumnWidth(0, 55 * 256);
-        sheet.setColumnWidth(1, 22 * 256);
-        sheet.setColumnWidth(2, 46 * 256);
-        sheet.createFreezePane(0, 1);
-
-        if (rowIndex > 1) {
-            sheet.setAutoFilter(
-                    new CellRangeAddress(
-                            0,
-                            rowIndex - 1,
-                            0,
-                            2
-                    )
-            );
-        }
+        sheet.setColumnWidth(0, 24 * 256);
+        sheet.setColumnWidth(1, 15 * 256);
+        sheet.setColumnWidth(2, 19 * 256);
+        sheet.setColumnWidth(3, 70 * 256);
+        sheet.createFreezePane(2, 1);
+        sheet.setAutoFilter(new CellRangeAddress(0, Math.max(1, rowIndex - 1), 0, 3));
     }
 
     private void createNotFoundCtSheet(
@@ -885,12 +796,7 @@ public class SpreadsheetService {
 
         CellStyle alternateStyle = workbook.createCellStyle();
         alternateStyle.cloneStyleFrom(normalStyle);
-        alternateStyle.setFillForegroundColor(
-                IndexedColors.GREY_25_PERCENT.getIndex()
-        );
-        alternateStyle.setFillPattern(
-                FillPatternType.SOLID_FOREGROUND
-        );
+        setReportFill(alternateStyle, 0xF4F5F7);
 
         CellStyle alternateCenteredStyle = workbook.createCellStyle();
         alternateCenteredStyle.cloneStyleFrom(alternateStyle);
@@ -1045,12 +951,7 @@ public class SpreadsheetService {
 
         CellStyle alternateStyle = workbook.createCellStyle();
         alternateStyle.cloneStyleFrom(normalStyle);
-        alternateStyle.setFillForegroundColor(
-                IndexedColors.GREY_25_PERCENT.getIndex()
-        );
-        alternateStyle.setFillPattern(
-                FillPatternType.SOLID_FOREGROUND
-        );
+        setReportFill(alternateStyle, 0xF4F5F7);
 
         CellStyle alternateCenteredStyle = workbook.createCellStyle();
         alternateCenteredStyle.cloneStyleFrom(alternateStyle);
@@ -1228,6 +1129,63 @@ public class SpreadsheetService {
         }
     }
 
+    private record SummaryMetric(String section, String label, Object value, String description) {}
+
+    private List<SummaryMetric> buildSummaryMetrics(
+            int pdfsAvaliados, int danfesEncontradas, int contasEncontradas,
+            int contasNaoEncontradas, int contasSemCenario, int totalContasPlanilha
+    ) {
+        boolean hasSpreadsheet = xlsxPath != null;
+        String identification = "Identificação da execução";
+        String received = "Recebimento dos PDFs";
+        String matching = "Cruzamento com a planilha";
+        String scenarios = "CTs cadastrados na planilha";
+        String notApplicable = "Não se aplica";
+
+        return List.of(
+                new SummaryMetric(identification, "Data de processamento",
+                        dataProcessamento.format(DateTimeFormatter.ofPattern("dd/MM/yyyy", Locale.ROOT)),
+                        "Data em que a automação iniciou esta execução."),
+                new SummaryMetric(identification, "Lote",
+                        lote.isPresent() ? lote.getAsInt() : "Não identificado",
+                        "Número do lote extraído do nome do ZIP recebido."),
+                new SummaryMetric(identification, "Modo de processamento",
+                        hasSpreadsheet ? "Com planilha" : "Sem planilha",
+                        "Indica se foi fornecida uma planilha para associar contas aos CTs."),
+
+                new SummaryMetric(received, "PDFs avaliados", pdfsAvaliados,
+                        "Quantidade de arquivos PDF lidos, inclusive os que não possuem uma conta identificada."),
+                new SummaryMetric(received, "DANFEs encontradas", danfesEncontradas,
+                        "Quantidade total de DANFEs identificadas nos PDFs, com base nas chaves de acesso extraídas."),
+                new SummaryMetric(received, "Total de contas recebidas", receivedDisplayAccounts.size(),
+                        "Contas diferentes identificadas nos PDFs, com ou sem CT. Uma conta presente em vários PDFs é contada uma única vez."),
+                new SummaryMetric(received, "Contas sem CT associado", contasSemCenario,
+                        hasSpreadsheet
+                                ? "Contas recebidas que não possuem uma associação com CT na planilha fornecida."
+                                : "Todas as contas recebidas, pois não foi fornecida uma planilha para associação aos CTs."),
+
+                new SummaryMetric(matching, "Total de contas na planilha",
+                        hasSpreadsheet ? totalContasPlanilha : notApplicable,
+                        "Contas diferentes informadas na planilha de cenários, sem considerar repetições."),
+                new SummaryMetric(matching, "Contas da planilha encontradas",
+                        hasSpreadsheet ? contasEncontradas : notApplicable,
+                        "Contas da planilha que também foram identificadas nos PDFs recebidos, sem duplicidade."),
+                new SummaryMetric(matching, "Contas da planilha não encontradas",
+                        hasSpreadsheet ? contasNaoEncontradas : notApplicable,
+                        "Contas esperadas na planilha que não foram identificadas em nenhum PDF recebido."),
+
+                new SummaryMetric(scenarios, "Total de CTs",
+                        hasSpreadsheet ? getTotalCtCount() : notApplicable,
+                        "Quantidade de CTs diferentes cadastrados na planilha de cenários."),
+                new SummaryMetric(scenarios, "CTs com contas informadas",
+                        hasSpreadsheet ? getFilledCtCount() : notApplicable,
+                        "CTs que possuem pelo menos uma conta informada na planilha, mesmo que seu PDF ainda não tenha sido recebido."),
+                new SummaryMetric(scenarios, "CTs sem contas informadas",
+                        hasSpreadsheet ? getUnfilledCtCount() : notApplicable,
+                        "CTs cadastrados na planilha que não possuem nenhuma conta informada.")
+        );
+    }
+
     private void createSummarySheet(
             XSSFWorkbook workbook,
             int pdfsAvaliados,
@@ -1239,175 +1197,147 @@ public class SpreadsheetService {
     ) {
         Sheet sheet = workbook.createSheet("Resumo");
         sheet.setDisplayGridlines(false);
-        sheet.setZoom(100);
+        sheet.setZoom(90);
+        sheet.setColumnWidth(0, 43 * 256);
+        sheet.setColumnWidth(1, 23 * 256);
+        sheet.setColumnWidth(2, 78 * 256);
 
         CellStyle titleStyle = workbook.createCellStyle();
-        titleStyle.setFillForegroundColor(
-                IndexedColors.DARK_RED.getIndex()
-        );
-        titleStyle.setFillPattern(
-                FillPatternType.SOLID_FOREGROUND
-        );
-        titleStyle.setAlignment(
-                HorizontalAlignment.CENTER
-        );
-        titleStyle.setVerticalAlignment(
-                VerticalAlignment.CENTER
-        );
-        setBorders(titleStyle);
-
+        setReportFill(titleStyle, 0xA51D38);
+        titleStyle.setVerticalAlignment(VerticalAlignment.CENTER);
+        titleStyle.setAlignment(HorizontalAlignment.LEFT);
+        titleStyle.setIndention((short) 1);
         Font titleFont = workbook.createFont();
         titleFont.setBold(true);
-        titleFont.setColor(
-                IndexedColors.WHITE.getIndex()
-        );
-        titleFont.setFontHeightInPoints((short) 14);
+        titleFont.setColor(IndexedColors.WHITE.getIndex());
+        titleFont.setFontHeightInPoints((short) 16);
         titleStyle.setFont(titleFont);
 
-        CellStyle labelStyle = workbook.createCellStyle();
-        labelStyle.setFillForegroundColor(
-                IndexedColors.GREY_25_PERCENT.getIndex()
-        );
-        labelStyle.setFillPattern(
-                FillPatternType.SOLID_FOREGROUND
-        );
-        labelStyle.setVerticalAlignment(
-                VerticalAlignment.CENTER
-        );
-        labelStyle.setAlignment(
-                HorizontalAlignment.LEFT
-        );
-        setBorders(labelStyle);
+        CellStyle sectionStyle = workbook.createCellStyle();
+        setReportFill(sectionStyle, 0xFDE8E8);
+        sectionStyle.setVerticalAlignment(VerticalAlignment.CENTER);
+        sectionStyle.setIndention((short) 1);
+        Font sectionFont = workbook.createFont();
+        sectionFont.setBold(true);
+        sectionFont.setColor(IndexedColors.DARK_RED.getIndex());
+        sectionFont.setFontHeightInPoints((short) 11);
+        sectionStyle.setFont(sectionFont);
 
+        CellStyle labelStyle = workbook.createCellStyle();
+        labelStyle.cloneStyleFrom(createNormalStyle(workbook));
+        labelStyle.setIndention((short) 1);
         Font labelFont = workbook.createFont();
         labelFont.setBold(true);
+        labelFont.setColor(IndexedColors.GREY_80_PERCENT.getIndex());
         labelFont.setFontHeightInPoints((short) 11);
         labelStyle.setFont(labelFont);
 
         CellStyle valueStyle = workbook.createCellStyle();
-        valueStyle.setAlignment(
-                HorizontalAlignment.CENTER
-        );
-        valueStyle.setVerticalAlignment(
-                VerticalAlignment.CENTER
-        );
-        valueStyle.setWrapText(true);
-        setBorders(valueStyle);
-
+        valueStyle.cloneStyleFrom(createNormalStyle(workbook));
+        valueStyle.setAlignment(HorizontalAlignment.CENTER);
+        valueStyle.setDataFormat(workbook.createDataFormat().getFormat("#,##0"));
         Font valueFont = workbook.createFont();
         valueFont.setBold(true);
-        valueFont.setFontHeightInPoints((short) 11);
+        valueFont.setColor(IndexedColors.DARK_RED.getIndex());
+        valueFont.setFontHeightInPoints((short) 14);
         valueStyle.setFont(valueFont);
 
-        Row titleRow = sheet.createRow(0);
-        titleRow.setHeightInPoints(32);
+        CellStyle textValueStyle = workbook.createCellStyle();
+        textValueStyle.cloneStyleFrom(valueStyle);
+        Font textValueFont = workbook.createFont();
+        textValueFont.setBold(true);
+        textValueFont.setColor(IndexedColors.GREY_80_PERCENT.getIndex());
+        textValueFont.setFontHeightInPoints((short) 11);
+        textValueStyle.setFont(textValueFont);
 
-        Cell titleCell = titleRow.createCell(0);
-        titleCell.setCellValue("Resumo da Execução");
-        titleCell.setCellStyle(titleStyle);
+        CellStyle detailStyle = createNormalStyle(workbook);
+        detailStyle.setIndention((short) 1);
+        CellStyle alternateLabelStyle = workbook.createCellStyle();
+        alternateLabelStyle.cloneStyleFrom(labelStyle);
+        setReportFill(alternateLabelStyle, 0xF4F5F7);
+        CellStyle alternateValueStyle = workbook.createCellStyle();
+        alternateValueStyle.cloneStyleFrom(valueStyle);
+        setReportFill(alternateValueStyle, 0xF4F5F7);
+        CellStyle alternateTextValueStyle = workbook.createCellStyle();
+        alternateTextValueStyle.cloneStyleFrom(textValueStyle);
+        setReportFill(alternateTextValueStyle, 0xF4F5F7);
+        CellStyle alternateDetailStyle = workbook.createCellStyle();
+        alternateDetailStyle.cloneStyleFrom(detailStyle);
+        setReportFill(alternateDetailStyle, 0xF4F5F7);
 
-        Cell titleCell2 = titleRow.createCell(1);
-        titleCell2.setCellStyle(titleStyle);
+        createSummaryBand(sheet, 0, "Resumo do processamento NFCOM", titleStyle, 38);
+        Row header = sheet.createRow(1);
+        header.setHeightInPoints(27);
+        CellStyle headerStyle = createHeaderStyle(workbook);
+        createTextCell(header, 0, "Indicador", headerStyle);
+        createTextCell(header, 1, "Resultado", headerStyle);
+        createTextCell(header, 2, "O que significa", headerStyle);
 
-        sheet.addMergedRegion(
-                new CellRangeAddress(0, 0, 0, 1)
-        );
+        int rowIndex = 2;
+        int metricIndex = 0;
+        String currentSection = "";
+        for (SummaryMetric metric : buildSummaryMetrics(pdfsAvaliados, danfesEncontradas,
+                contasEncontradas, contasNaoEncontradas, contasSemCenario, totalContasPlanilha)) {
+            if (!currentSection.equals(metric.section())) {
+                currentSection = metric.section();
+                createSummaryBand(sheet, rowIndex++, currentSection, sectionStyle, 25);
+                metricIndex = 0;
+            }
 
-        createSummaryRow(
-                sheet,
-                2,
-                "PDFs avaliados nesta execução",
-                pdfsAvaliados,
-                labelStyle,
-                valueStyle
-        );
+            Row row = sheet.createRow(rowIndex++);
+            boolean alternate = metricIndex++ % 2 != 0;
+            int lines = Math.max(estimateLines(metric.label(), 39),
+                    estimateLines(metric.description(), 72));
+            row.setHeightInPoints(Math.max(30, lines * 15f + 9));
 
-        createSummaryRow(
-                sheet,
-                3,
-                "DANFEs encontradas nesta execução",
-                danfesEncontradas,
-                labelStyle,
-                valueStyle
-        );
+            createTextCell(row, 0, metric.label(), alternate ? alternateLabelStyle : labelStyle);
+            Cell valueCell = row.createCell(1);
+            if (metric.value() instanceof Number number) {
+                valueCell.setCellValue(number.doubleValue());
+                valueCell.setCellStyle(alternate ? alternateValueStyle : valueStyle);
+            } else {
+                valueCell.setCellValue(String.valueOf(metric.value()));
+                valueCell.setCellStyle(alternate ? alternateTextValueStyle : textValueStyle);
+            }
+            createTextCell(row, 2, metric.description(), alternate ? alternateDetailStyle : detailStyle);
+        }
 
-        createSummaryRow(
-                sheet,
-                4,
-                "Contas encontradas",
-                contasEncontradas,
-                labelStyle,
-                valueStyle
-        );
+        CellStyle noteStyle = workbook.createCellStyle();
+        noteStyle.cloneStyleFrom(detailStyle);
+        setReportFill(noteStyle, 0xF4F5F7);
+        String note = (xlsxPath == null
+                ? "Não se aplica: nenhuma planilha de cenários foi fornecida. "
+                : "")
+                + "Na aba Contas Encontradas, uma conta ligada a vários CTs aparece em cada associação. "
+                + "A quantidade de DANFEs da conta se repete nessas linhas; utilize o total deste resumo.";
+        createSummaryBand(sheet, rowIndex + 1, note, noteStyle,
+                Math.max(38, estimateLines(note, 125) * 15 + 9));
 
-        createSummaryRow(
-                sheet,
-                5,
-                "Contas não encontradas",
-                contasNaoEncontradas,
-                labelStyle,
-                valueStyle
-        );
+        sheet.createFreezePane(0, 2);
+    }
 
-        createSummaryRow(
-                sheet,
-                6,
-                "Contas sem Cenário",
-                contasSemCenario,
-                labelStyle,
-                valueStyle
-        );
+    private void createSummaryBand(Sheet sheet, int rowIndex, String text, CellStyle style, float height) {
+        Row row = sheet.createRow(rowIndex);
+        row.setHeightInPoints(height);
+        createTextCell(row, 0, text, style);
+        createTextCell(row, 1, "", style);
+        createTextCell(row, 2, "", style);
+        sheet.addMergedRegion(new CellRangeAddress(rowIndex, rowIndex, 0, 2));
+    }
 
-        createSummaryRow(
-                sheet,
-                7,
-                "Total de contas únicas na planilha",
-                totalContasPlanilha,
-                labelStyle,
-                valueStyle
-        );
-
-        createSummaryRow(
-                sheet,
-                9,
-                "Total de CTs",
-                getTotalCtCount(),
-                labelStyle,
-                valueStyle
-        );
-
-        createSummaryRow(
-                sheet,
-                10,
-                "Total de CTs Preenchidos",
-                getFilledCtCount(),
-                labelStyle,
-                valueStyle
-        );
-
-        createSummaryRow(
-                sheet,
-                11,
-                "Total de CTs Não Preenchidos",
-                getUnfilledCtCount(),
-                labelStyle,
-                valueStyle
-        );
-
-        sheet.setColumnWidth(0, 42 * 256);
-        sheet.setColumnWidth(1, 30 * 256);
+    private static void setReportFill(CellStyle style, int rgb) {
+        XSSFColor color = new XSSFColor(
+                new byte[]{(byte) (rgb >> 16), (byte) (rgb >> 8), (byte) rgb},
+                new DefaultIndexedColorMap());
+        ((XSSFCellStyle) style).setFillForegroundColor(color);
+        style.setFillPattern(FillPatternType.SOLID_FOREGROUND);
     }
 
     private CellStyle createHeaderStyle(
             XSSFWorkbook workbook
     ) {
         CellStyle style = workbook.createCellStyle();
-        style.setFillForegroundColor(
-                IndexedColors.DARK_RED.getIndex()
-        );
-        style.setFillPattern(
-                FillPatternType.SOLID_FOREGROUND
-        );
+        setReportFill(style, 0xA51D38);
         style.setAlignment(
                 HorizontalAlignment.CENTER
         );
@@ -1433,15 +1363,17 @@ public class SpreadsheetService {
     ) {
         CellStyle style = workbook.createCellStyle();
         style.setVerticalAlignment(
-                VerticalAlignment.TOP
+                VerticalAlignment.CENTER
         );
         style.setAlignment(
                 HorizontalAlignment.LEFT
         );
         style.setWrapText(true);
-        setBorders(style);
+        style.setBorderBottom(BorderStyle.THIN);
+        style.setBottomBorderColor(IndexedColors.GREY_25_PERCENT.getIndex());
 
         Font font = workbook.createFont();
+        font.setColor(IndexedColors.GREY_80_PERCENT.getIndex());
         font.setFontHeightInPoints((short) 10);
         style.setFont(font);
 
@@ -1459,46 +1391,6 @@ public class SpreadsheetService {
                 value == null ? "" : value
         );
         cell.setCellStyle(style);
-    }
-
-    private void createSummaryRow(
-            Sheet sheet,
-            int rowIndex,
-            String label,
-            int value,
-            CellStyle labelStyle,
-            CellStyle valueStyle
-    ) {
-        createSummaryRow(
-                sheet,
-                rowIndex,
-                label,
-                String.valueOf(value),
-                labelStyle,
-                valueStyle
-        );
-    }
-
-    private void createSummaryRow(
-            Sheet sheet,
-            int rowIndex,
-            String label,
-            String value,
-            CellStyle labelStyle,
-            CellStyle valueStyle
-    ) {
-        Row row = sheet.createRow(rowIndex);
-        row.setHeightInPoints(27);
-
-        Cell labelCell = row.createCell(0);
-        labelCell.setCellValue(label);
-        labelCell.setCellStyle(labelStyle);
-
-        Cell valueCell = row.createCell(1);
-        valueCell.setCellValue(
-                value == null ? "" : value
-        );
-        valueCell.setCellStyle(valueStyle);
     }
 
     private String buildScenarioFolderName(

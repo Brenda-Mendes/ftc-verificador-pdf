@@ -72,7 +72,7 @@ public class MainWindow extends JFrame {
 
     private final JLabel statusTitle = new JLabel("Aguardando arquivos");
     private final JLabel statusDetail = new JLabel(
-            "Selecione os quatro caminhos para iniciar."
+            "Selecione os PDFs e a pasta de saída para iniciar."
     );
 
     private final JLabel statusBadge = createStatusBadge(
@@ -274,8 +274,8 @@ public class MainWindow extends JFrame {
         rows.add(
                 createSelectorRow(
                         "2",
-                        "Planilha de cenários",
-                        "Usada apenas como base de consulta desta execução.",
+                        "Planilha de cenários (opcional)",
+                        "Sem planilha, os PDFs serão organizados por conta.",
                         spreadsheetField,
                         selectSpreadsheetButton
                 )
@@ -948,6 +948,17 @@ public class MainWindow extends JFrame {
                 )
         );
 
+        if (spreadsheet != null) {
+            javax.swing.JButton clearButton = new javax.swing.JButton("Remover planilha");
+            clearButton.addActionListener(event -> {
+                spreadsheet = null;
+                spreadsheetField.setText("");
+                updateActionButtonsState();
+                chooser.cancelSelection();
+            });
+            chooser.setAccessory(clearButton);
+        }
+
         if (
                 chooser.showOpenDialog(this)
                         == JFileChooser.APPROVE_OPTION
@@ -1052,8 +1063,8 @@ public class MainWindow extends JFrame {
         if (!hasAllSelections()) {
             JOptionPane.showMessageDialog(
                     this,
-                    "Selecione a pasta ou ZIP dos PDFs, a planilha "
-                            + "e a pasta base de saída. O ZIP dos XMLs é opcional.",
+                    "Selecione a pasta ou ZIP dos PDFs e a pasta base de saída. "
+                            + "A planilha e o ZIP dos XMLs são opcionais.",
                     "Campos obrigatórios",
                     JOptionPane.WARNING_MESSAGE
             );
@@ -1143,17 +1154,11 @@ public class MainWindow extends JFrame {
                                     )
                             );
 
-                            matchesCountValue.setText(
-                                    String.valueOf(
-                                            result.getContasEncontradas()
-                                    )
-                            );
+                            matchesCountValue.setText(spreadsheet == null ? "N/A" :
+                                    String.valueOf(result.getContasEncontradas()));
 
-                            notFoundCountValue.setText(
-                                    String.valueOf(
-                                            result.getContasNaoEncontradas()
-                                    )
-                            );
+                            notFoundCountValue.setText(spreadsheet == null ? "N/A" :
+                                    String.valueOf(result.getContasNaoEncontradas()));
 
                             noScenarioCountValue.setText(
                                     String.valueOf(
@@ -1181,7 +1186,9 @@ public class MainWindow extends JFrame {
 
                             setStatus(
                                     "Processamento concluído",
-                                    "Contas encontradas: "
+                                    spreadsheet == null
+                                            ? "Sem planilha | Contas identificadas: " + result.getContasSemCenario() + "."
+                                            : "Contas encontradas: "
                                             + result.getContasEncontradas()
                                             + " | Não encontradas: "
                                             + result.getContasNaoEncontradas()
@@ -1193,8 +1200,8 @@ public class MainWindow extends JFrame {
                             );
 
                             appendStatus(
-                                    "Total de contas únicas na planilha: "
-                                            + result.getTotalContasPlanilha()
+                                    spreadsheet == null ? "Planilha não informada." :
+                                    "Total de contas únicas na planilha: " + result.getTotalContasPlanilha()
                             );
 
                             appendStatus(
@@ -1325,7 +1332,6 @@ public class MainWindow extends JFrame {
 
     private boolean hasAllSelections() {
         return pdfFolder != null
-                && spreadsheet != null
                 && outputBaseFolder != null;
     }
 
